@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- `robust_prefix::within_budget` keeps fewer states. Its budget program and
+  forward search store each cell's remaining budget clamped to what the rest
+  of the plan can still spend. Answers are unchanged. The saving grows as the
+  budget approaches what the rest of the plan can lose: on a four-world test
+  chart the budget program needs 75 states instead of 923, and the forward
+  search 31 labels instead of 748. Small budgets see little change.
+- In debug builds and tests, `WithinBudget::verify` and `verify_for` replay
+  the budget program with raw remaining budgets, an independent check of the
+  clamping. Release builds verify with the clamped budgets.
+
+### Upgrading from 0.9.0
+
+- Debug-build verification can need more states than solving, up to
+  `state_bound`. A caller that passes a tight `max_states` to `verify` or
+  `verify_for` in debug builds may now get `Error::StateLimit`.
+
 ## 0.9.0
 
 - Find the score closest to a target with `windows::ClosestTo` or check

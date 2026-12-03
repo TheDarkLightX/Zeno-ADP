@@ -558,9 +558,13 @@ impl WithinBudget {
     pub const LABEL: Label = Label::Exact;
 
     /// Replay the values, the prefix's regret and completions, recompute the
-    /// greatest credit by a forward search over per-world slack vectors, and replay
-    /// the budget dynamic program for the count and the first prefix, keeping at most
-    /// `max_states` states in each (see [`within_budget`]).
+    /// greatest credit by a forward search over normalized remaining budgets, and
+    /// replay the budget dynamic program for the best credit, tie count and first prefix.
+    ///
+    /// In debug builds the budget program uses raw remaining budgets to check the
+    /// normalization independently. It can require more slots than [`within_budget`].
+    /// Each pass respects `max_states` and returns [`Error::StateLimit`] if it runs
+    /// out of slots. [`state_bound`] also bounds the raw replay.
     ///
     /// This checks the answer to the budget recorded in the certificate. Use
     /// [`WithinBudget::verify_for`] to also check that it is the budget you asked about.
@@ -569,6 +573,17 @@ impl WithinBudget {
         chart: &Chart<O>,
         worlds: usize,
         max_states: usize,
+    ) -> Result<(), Error> {
+        let raw_replay = cfg!(any(test, debug_assertions));
+        self.verify_with_budget_replay(chart, worlds, max_states, raw_replay)
+    }
+
+    fn verify_with_budget_replay<O: PlanStep>(
+        &self,
+        chart: &Chart<O>,
+        worlds: usize,
+        max_states: usize,
+        raw_replay: bool,
     ) -> Result<(), Error> {
         check_plan_chart(chart, worlds)?;
         self.values.verify(chart)?;
@@ -592,19 +607,34 @@ impl WithinBudget {
                 "the prefix credit differs from the recorded best",
             ));
         }
-        if forward_best(chart, &self.values, &self.budget, max_states)? != self.best {
+        if max_states == 0 {
+            return Err(Error::StateLimit { limit: max_states });
+        }
+        let budgets = BudgetNormalization::new(chart, &self.values);
+        if forward_best(&budgets, &self.budget, max_states)? != self.best {
             return Err(Error::Plan("a prefix within budget has more credit"));
         }
+        let budget_key = |cell, left| {
+            if raw_replay {
+                left
+            } else {
+                budgets.at(cell, left)
+            }
+        };
         let mut memo = HashMap::new();
         let (best, count) = budget_solve(
             chart,
             &self.values,
+            &budget_key,
             chart.root(),
             &self.budget,
             &mut memo,
             max_states,
         )?;
-        if best != self.best || count != self.count {
+        if best != self.best {
+            return Err(Error::Plan("the best credit differs in the budget replay"));
+        }
+        if count != self.count {
             return Err(Error::Plan(
                 "the count of prefixes of greatest credit differs",
             ));
@@ -612,6 +642,7 @@ impl WithinBudget {
         if first_budget_prefix(
             chart,
             &self.values,
+            &budget_key,
             &self.budget,
             best,
             &mut memo,
@@ -658,23 +689,115 @@ pub fn state_bound<O>(chart: &Chart<O>, budget: &[BigUint]) -> BigUint {
         })
 }
 
-/// Greatest credit within budget by forward search over prefixes, keeping at each
-/// cell only slack vectors that no kept vector dominates with at least its credit.
-/// This is a weak pruning certificate: a dropped label has a kept label with no
-/// more slack in any world and no less credit, and the same extensions.
+struct SuffixBudget {
+    cap: Vec<BigUint>,
+    local_support: bool,
+}
+
+/// Per-cell budget normalization derived from checked optimal potentials.
+struct BudgetNormalization<'a, O> {
+    chart: &'a Chart<O>,
+    values: &'a Optima,
+    suffix: Vec<SuffixBudget>,
+}
+
+impl<'a, O: PlanStep> BudgetNormalization<'a, O> {
+    fn new(chart: &'a Chart<O>, values: &'a Optima) -> Self {
+        let mut suffix: Vec<SuffixBudget> = Vec::with_capacity(chart.cells().len());
+        // In rank order the child caps are ready before their parents.
+        for (cell, rules) in chart.cells().iter().enumerate() {
+            let mut cap = vec![BigUint::ZERO; values.models()];
+            let mut local_support = true;
+            for rule in rules {
+                let Some(mut demand) = slack_vector(rule, cell, values) else {
+                    continue;
+                };
+                if let Some(&child) = rule.children.first() {
+                    local_support &= suffix[child].cap.iter().all(|b| *b == BigUint::ZERO);
+                    for (need, tail) in demand.iter_mut().zip(&suffix[child].cap) {
+                        *need += tail;
+                    }
+                }
+                for (bound, need) in cap.iter_mut().zip(demand) {
+                    if need > *bound {
+                        *bound = need;
+                    }
+                }
+            }
+            suffix.push(SuffixBudget { cap, local_support });
+        }
+        Self {
+            chart,
+            values,
+            suffix,
+        }
+    }
+
+    fn at(&self, cell: Cell, mut left: Vec<BigUint>) -> Vec<BigUint> {
+        let profile = &self.suffix[cell];
+        let mut all_admitted = true;
+        for (amount, cap) in left.iter_mut().zip(&profile.cap) {
+            if *amount < *cap {
+                all_admitted = false;
+            } else {
+                amount.clone_from(cap);
+            }
+        }
+        if all_admitted || !profile.local_support {
+            return left;
+        }
+
+        // Every live child has zero cap, so a suffix demands either zero
+        // (stop) or exactly the slack of its first rule. Take the greatest
+        // demand in each world among those that are jointly affordable.
+        let mut envelope = vec![BigUint::ZERO; left.len()];
+        for rule in &self.chart.cells()[cell] {
+            let Some(demand) = slack_vector(rule, cell, self.values) else {
+                continue;
+            };
+            if demand
+                .iter()
+                .zip(&left)
+                .all(|(need, amount)| need <= amount)
+            {
+                for (bound, need) in envelope.iter_mut().zip(demand) {
+                    if need > *bound {
+                        *bound = need;
+                    }
+                }
+            }
+        }
+        envelope
+    }
+}
+
+/// Slack in every world, or None for a rule with no completion.
+fn slack_vector<O: PlanStep>(rule: &Rule<O>, cell: Cell, values: &Optima) -> Option<Vec<BigUint>> {
+    (0..values.models())
+        .map(|world| {
+            slack(rule, cell, world, values).map(|used| {
+                used.to_biguint()
+                    .expect("optimal potentials give nonnegative slack")
+            })
+        })
+        .collect()
+}
+
+/// Greatest credit within budget by forward search over normalized remaining
+/// budgets. At the same cell, at least as much budget in every world and at
+/// least as much credit dominate a label.
 fn forward_best<O: PlanStep>(
-    chart: &Chart<O>,
-    values: &Optima,
+    budgets: &BudgetNormalization<'_, O>,
     budget: &[BigUint],
     max_states: usize,
 ) -> Result<Credit, Error> {
     if max_states == 0 {
         return Err(Error::StateLimit { limit: max_states });
     }
-    let worlds = budget.len();
-    let limit: Vec<BigInt> = budget.iter().map(|b| BigInt::from(b.clone())).collect();
-    let mut labels: HashMap<Cell, Vec<(Vec<BigInt>, Credit)>> = HashMap::new();
-    labels.insert(chart.root(), vec![(vec![BigInt::ZERO; worlds], 0)]);
+    let chart = budgets.chart;
+    let root = chart.root();
+    let mut labels: HashMap<Cell, Vec<(Vec<BigUint>, Credit)>> = HashMap::new();
+    labels.insert(root, vec![(budgets.at(root, budget.to_vec()), 0)]);
     let mut kept = 1usize;
     let mut best: Credit = 0;
     // Cells are in rank order with children below parents, so visiting cells in
@@ -683,34 +806,26 @@ fn forward_best<O: PlanStep>(
         let Some(here) = labels.remove(&cell) else {
             continue;
         };
-        for (used, credit) in &here {
+        for (left, credit) in &here {
             best = best.max(*credit);
             for rule in &chart.cells()[cell] {
-                let mut next = used.clone();
-                let mut fits = true;
-                for (world, slot) in next.iter_mut().enumerate() {
-                    match slack(rule, cell, world, values) {
-                        Some(value) => *slot += value,
-                        None => fits = false,
-                    }
-                    fits &= *slot <= limit[world];
-                }
-                if !fits {
+                let Some(rest) = spend(rule, cell, budgets.values, left) else {
                     continue;
-                }
+                };
                 let gained = credit + Credit::from(rule.operator.credit());
                 match rule.children.first() {
                     None => best = best.max(gained),
                     Some(&child) => {
+                        let next = budgets.at(child, rest);
                         let entry = labels.entry(child).or_default();
                         if entry.iter().any(|(kept, c)| {
-                            *c >= gained && kept.iter().zip(&next).all(|(k, n)| k <= n)
+                            *c >= gained && kept.iter().zip(&next).all(|(k, n)| k >= n)
                         }) {
                             continue;
                         }
                         let before = entry.len();
                         entry.retain(|(kept, c)| {
-                            !(gained >= *c && next.iter().zip(kept).all(|(n, k)| n <= k))
+                            !(gained >= *c && next.iter().zip(kept).all(|(n, k)| n >= k))
                         });
                         kept -= before - entry.len();
                         if kept >= max_states {
@@ -730,13 +845,14 @@ fn forward_best<O: PlanStep>(
 /// The prefix of greatest credit whose regret in each world is within that world's
 /// budget, the number of such prefixes, and one completion per world within budget.
 ///
-/// The question is NP-hard, so the work grows with the budgets. The caller sets
+/// The question is NP-hard, so the work grows with the budgets.
 /// `max_states` bounds the sum of pending frames and memoized states in each
-/// budget DP pass. Each distinct `(cell, remaining budget)` occupies one slot.
-/// It also bounds the total live slack labels in the separate forward pass,
+/// budget DP pass. A slot holds one cell and its normalized remaining budget.
+/// It also bounds the total live labels in the separate forward pass,
 /// including labels of the cell being processed. Each pass starts with an empty
 /// state store. A zero limit or an admission beyond the limit returns
 /// [`Error::StateLimit`]. [`state_bound`] bounds the slots needed in each pass.
+/// The per-cell caps are derived from the chart separately from these slots.
 pub fn within_budget<O: PlanStep>(
     chart: &Chart<O>,
     worlds: usize,
@@ -750,10 +866,33 @@ pub fn within_budget<O: PlanStep>(
             actual: budget.len(),
         });
     }
-    let mut memo: HashMap<(Cell, Vec<BigUint>), (Credit, BigUint)> = HashMap::new();
-    let (best, count) = budget_solve(chart, &values, chart.root(), budget, &mut memo, max_states)?;
-    let prefix = first_budget_prefix(chart, &values, budget, best, &mut memo, max_states)?;
-    drop(memo);
+    if max_states == 0 {
+        return Err(Error::StateLimit { limit: max_states });
+    }
+    let (best, count, prefix) = {
+        let budgets = BudgetNormalization::new(chart, &values);
+        let budget_key = |cell, left| budgets.at(cell, left);
+        let mut memo = HashMap::new();
+        let (best, count) = budget_solve(
+            chart,
+            &values,
+            &budget_key,
+            chart.root(),
+            budget,
+            &mut memo,
+            max_states,
+        )?;
+        let prefix = first_budget_prefix(
+            chart,
+            &values,
+            &budget_key,
+            budget,
+            best,
+            &mut memo,
+            max_states,
+        )?;
+        (best, count, prefix)
+    };
     let regret = regret(chart, worlds, &prefix)?;
     let end = walk(chart, &prefix, |_, _| true)?;
     let completions = complete(chart, &values, &prefix, end);
@@ -766,7 +905,8 @@ pub fn within_budget<O: PlanStep>(
         regret,
         completions,
     };
-    answer.verify(chart, worlds, max_states)?;
+    // The solver's state limit applies to its normalized search and replay.
+    answer.verify_with_budget_replay(chart, worlds, max_states, false)?;
     Ok(Exact(answer))
 }
 
@@ -776,6 +916,7 @@ pub fn within_budget<O: PlanStep>(
 fn first_budget_prefix<O: PlanStep>(
     chart: &Chart<O>,
     values: &Optima,
+    budget_key: &impl Fn(Cell, Vec<BigUint>) -> Vec<BigUint>,
     budget: &[BigUint],
     best: Credit,
     memo: &mut HashMap<(Cell, Vec<BigUint>), (Credit, BigUint)>,
@@ -797,7 +938,8 @@ fn first_budget_prefix<O: PlanStep>(
             let gained = Credit::from(rule.operator.credit());
             let value = match rule.children.first() {
                 Some(&child) => {
-                    gained + budget_solve(chart, values, child, &rest, memo, max_states)?.0
+                    gained
+                        + budget_solve(chart, values, budget_key, child, &rest, memo, max_states)?.0
                 }
                 None => gained,
             };
@@ -837,6 +979,7 @@ fn spend<O: PlanStep>(
 fn budget_solve<O: PlanStep>(
     chart: &Chart<O>,
     values: &Optima,
+    budget_key: &impl Fn(Cell, Vec<BigUint>) -> Vec<BigUint>,
     cell: Cell,
     left: &[BigUint],
     memo: &mut HashMap<(Cell, Vec<BigUint>), (Credit, BigUint)>,
@@ -862,7 +1005,7 @@ fn budget_solve<O: PlanStep>(
         }
     }
 
-    let key = (cell, left.to_vec());
+    let key = (cell, budget_key(cell, left.to_vec()));
     if let Some(answer) = memo.get(&key) {
         return Ok(answer.clone());
     }
@@ -892,7 +1035,7 @@ fn budget_solve<O: PlanStep>(
         let gained = Credit::from(rule.operator.credit());
         let (value, ways) = match rule.children.first() {
             Some(&child) => {
-                let child_key = (child, rest);
+                let child_key = (child, budget_key(child, rest));
                 let Some((value, ways)) = memo.get(&child_key) else {
                     if stack.len() >= max_states - memo.len() {
                         return Err(Error::StateLimit { limit: max_states });
@@ -928,9 +1071,11 @@ mod budget_limit_tests {
         .unwrap();
         let values = check_plan_chart(&chart, 1).unwrap();
         let budget = [BigUint::ZERO];
+        let budgets = BudgetNormalization::new(&chart, &values);
+        let budget_key = |cell, left| budgets.at(cell, left);
         let mut memo = HashMap::new();
         assert_eq!(
-            budget_solve(&chart, &values, 1, &budget, &mut memo, 1),
+            budget_solve(&chart, &values, &budget_key, 1, &budget, &mut memo, 1),
             Err(Error::StateLimit { limit: 1 })
         );
         assert!(
@@ -948,8 +1093,60 @@ mod budget_limit_tests {
         let chart = Chart::new(vec![vec![Step::finish([0], 0)]], 0).unwrap();
         let values = check_plan_chart(&chart, 1).unwrap();
         assert_eq!(
-            forward_best(&chart, &values, &[BigUint::ZERO], 0),
+            forward_best(
+                &BudgetNormalization::new(&chart, &values),
+                &[BigUint::ZERO],
+                0
+            ),
             Err(Error::StateLimit { limit: 0 })
+        );
+    }
+
+    #[test]
+    fn joint_suffix_budget_preserves_ties_and_reduces_live_states() {
+        let chart = Chart::new(
+            vec![
+                vec![
+                    Step::finish([0, 0], 0),
+                    Step::finish([2, 2], 3),
+                    Step::finish([2, 2], 3),
+                ],
+                vec![
+                    Step::to([0, 0], 0, 0),
+                    Step::to([2, 0], 2, 0),
+                    Step::to([0, 2], 2, 0),
+                    Step::to([2, 2], 4, 0),
+                    Step::to([3, 2], 5, 0),
+                    Step::to([2, 3], 5, 0),
+                ],
+            ],
+            1,
+        )
+        .unwrap();
+        let budget = vec![BigUint::from(3u32); 2];
+        let slots = chart.cells().len() + 1; // Root plus the two residual classes.
+        let answer = within_budget(&chart, budget.len(), &budget, slots)
+            .unwrap()
+            .0;
+        assert_eq!(answer.best, 5);
+        assert_eq!(answer.count, BigUint::from(4u32)); // Two incoming rules, each with two ties.
+        assert_eq!(answer.prefix, vec![(1, 4)]);
+        assert_eq!(answer.regret, vec![BigInt::from(3), BigInt::from(2)]);
+        assert_eq!(answer.completions, vec![vec![(1, 4), (0, 0)]; budget.len()]);
+        // The raw verifier must distinguish the residuals of the six root rules.
+        let raw_slots = 1 + chart.cells()[chart.root()].len();
+        assert_eq!(
+            answer.verify_for(&chart, budget.len(), &budget, raw_slots - 1),
+            Err(Error::StateLimit {
+                limit: raw_slots - 1,
+            }),
+        );
+        answer
+            .verify_for(&chart, budget.len(), &budget, raw_slots)
+            .unwrap();
+        assert_eq!(
+            within_budget(&chart, budget.len(), &budget, slots - 1),
+            Err(Error::StateLimit { limit: slots - 1 }),
         );
     }
 }
