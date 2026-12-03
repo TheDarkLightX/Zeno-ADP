@@ -325,9 +325,12 @@ fn main() -> Result<(), zeno_adp::robust_prefix::Error> {
 `verify` replays each world's cell equations, the credit and count
 equations over zero-slack rules, the prefix and each completion. The
 budgeted certificate's greatest credit is recomputed by a separate forward
-search over per-world slack vectors, and its count and first prefix by the
-budget program. A certificate answers the budget recorded inside it; use
-`verify_for` to check that it is the budget you asked about.
+search over normalized remaining budgets. The budget program checks its
+greatest credit, tie count and first prefix. In debug builds explicit
+verification uses raw budgets in the budget program to check the solver's
+normalization independently. This can require more states than solving.
+A certificate answers the budget recorded inside it. Use `verify_for` to
+check that it is the budget you asked about.
 
 Zero regret takes a number of big-integer arithmetic operations linear in
 rules times worlds. An adversary argument, not a machine-checked proof, shows
@@ -335,10 +338,11 @@ that any exact method must read every cost of every world in the worst case.
 The budgeted question contains 0/1 knapsack, with one world and a chain of
 take-or-skip steps, so it is NP-hard. Its dynamic program visits at most one
 state per cell and remaining budget vector, and `state_bound` gives that
-number: the cells times the product of `budget[w] + 1`. The caller's
-`max_states` bounds pending frames plus memoized states in each budget DP
-pass, with one slot per distinct state. In the separate forward pass it
-bounds all live slack labels, including those at the cell being processed.
+number: the cells times the product of `budget[w] + 1`. That bound also
+covers verification with raw budgets. The caller's `max_states` bounds
+pending frames plus memoized states in each budget DP pass, with one slot per
+distinct state. In the separate forward pass it bounds all live budget
+labels, including those at the cell being processed.
 Passes use separate state stores. A zero limit or an admission beyond the
 limit returns `Error::StateLimit`.
 
