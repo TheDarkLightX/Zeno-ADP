@@ -161,6 +161,22 @@ struct Retained<'a, V, A> {
     peak_retained: usize,
 }
 
+impl<V, A> Drop for Retained<'_, V, A> {
+    /// Summaries still live after an early error are dropped in rank order,
+    /// as with the ordered map this table replaced; hash order would expose
+    /// the bucket layout to values with observable destructors.
+    fn drop(&mut self) {
+        if self.live.is_empty() {
+            return;
+        }
+        let mut ranks: Vec<Cell> = self.live.keys().copied().collect();
+        ranks.sort_unstable();
+        for rank in ranks {
+            drop(self.live.remove(&rank));
+        }
+    }
+}
+
 impl<'a, V, A> Retained<'a, V, A> {
     fn new(algebra: &'a A, wanted: BTreeSet<Cell>) -> Self {
         Self {
@@ -248,8 +264,7 @@ impl<'a, V, A> Retained<'a, V, A> {
 
     fn selection(mut self) -> Selection<V> {
         Selection {
-            answers: self
-                .wanted
+            answers: std::mem::take(&mut self.wanted)
                 .into_iter()
                 .map(|rank| (rank, self.live.remove(&rank)))
                 .collect(),
