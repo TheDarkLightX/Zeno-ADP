@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::fast::{fold_rule, Fold};
+use crate::fast::{fold_present, fold_rule, Fold};
 use crate::{reserve_table, Cell, Error};
 
 use super::{replay, ProductionSink, Program};
@@ -155,10 +155,26 @@ impl Retention {
 struct Retained<'a, V, A> {
     algebra: &'a A,
     wanted: BTreeSet<Cell>,
-    live: BTreeMap<Cell, V>,
+    live: HashMap<Cell, V>,
     chosen: Result<Option<V>, Error>,
     apply_error: Option<Error>,
     peak_retained: usize,
+}
+
+impl<V, A> Drop for Retained<'_, V, A> {
+    /// Summaries still live after an early error are dropped in rank order,
+    /// as with the ordered map this table replaced; hash order would expose
+    /// the bucket layout to values with observable destructors.
+    fn drop(&mut self) {
+        if self.live.is_empty() {
+            return;
+        }
+        let mut ranks: Vec<Cell> = self.live.keys().copied().collect();
+        ranks.sort_unstable();
+        for rank in ranks {
+            drop(self.live.remove(&rank));
+        }
+    }
 }
 
 impl<'a, V, A> Retained<'a, V, A> {
@@ -166,23 +182,51 @@ impl<'a, V, A> Retained<'a, V, A> {
         Self {
             algebra,
             wanted,
-            live: BTreeMap::new(),
+            live: HashMap::new(),
             chosen: Ok(None),
             apply_error: None,
             peak_retained: 0,
         }
     }
 
+    #[inline]
     fn rule<O>(&mut self, operator: &O, children: &[Cell]) -> Result<(), Error>
     where
         A: Fold<O, Value = V>,
     {
-        fold_rule(
-            self.algebra,
-            &mut self.chosen,
-            operator,
-            children.iter().map(|child| self.live.get(child)),
-        )
+        // Resolve the common fixed arities once. The general fold checks
+        // presence then reads the children again during application.
+        match children {
+            [] => fold_present(self.algebra, &mut self.chosen, operator, std::iter::empty()),
+            [child] => {
+                if let Some(value) = self.live.get(child) {
+                    fold_present(
+                        self.algebra,
+                        &mut self.chosen,
+                        operator,
+                        std::iter::once(value),
+                    )?;
+                }
+                Ok(())
+            }
+            [first, second] => {
+                if let (Some(first), Some(second)) = (self.live.get(first), self.live.get(second)) {
+                    fold_present(
+                        self.algebra,
+                        &mut self.chosen,
+                        operator,
+                        [first, second].into_iter(),
+                    )?;
+                }
+                Ok(())
+            }
+            _ => fold_rule(
+                self.algebra,
+                &mut self.chosen,
+                operator,
+                children.iter().map(|child| self.live.get(child)),
+            ),
+        }
     }
 
     fn rule_deferred<O>(&mut self, operator: &O, children: &[Cell])
@@ -220,8 +264,7 @@ impl<'a, V, A> Retained<'a, V, A> {
 
     fn selection(mut self) -> Selection<V> {
         Selection {
-            answers: self
-                .wanted
+            answers: std::mem::take(&mut self.wanted)
                 .into_iter()
                 .map(|rank| (rank, self.live.remove(&rank)))
                 .collect(),
